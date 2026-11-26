@@ -23,7 +23,7 @@ enum InboundProgress: CaseIterable, Sendable {
     case ended
 }
 
-struct HTTP3RequestStreamValidatorTests {
+@Suite struct HTTP3RequestStreamValidatorTests {
     /// A validator whose inbound message got as far as `progress`.
     @available(anyAppleOS 27, *)
     static func makeValidator(
@@ -51,7 +51,7 @@ struct HTTP3RequestStreamValidatorTests {
         for _ in 0..<interimResponses {
             // Stop here otherwise: only a HEADERS frame announced by `.decodeHead` may be received as a head.
             try #require(validator.receivedFrame(.headers).kind == .decodeHead)
-            validator.receivedHead(informational: true)
+            validator.decodedHead(isInformational: true)
         }
         // The final head is still to come, and interim responses have no body.
         #expect(validator.receivedFrame(.data).kind == .connectionError)
@@ -78,7 +78,7 @@ struct HTTP3RequestStreamValidatorTests {
     @Test func recordingAnUnannouncedHeadTraps() async {
         await #expect(processExitsWith: .failure) {
             var validator = HTTP3RequestStreamValidator(connectionType: .client)
-            validator.receivedHead(informational: false)
+            validator.decodedHead(isInformational: false)
         }
     }
 
@@ -88,7 +88,7 @@ struct HTTP3RequestStreamValidatorTests {
         await #expect(processExitsWith: .failure) {
             var validator = HTTP3RequestStreamValidator(connectionType: .server)
             _ = validator.receivedFrame(.headers)
-            validator.receivedHead(informational: true)
+            validator.decodedHead(isInformational: true)
         }
     }
 
@@ -107,7 +107,7 @@ struct HTTP3RequestStreamValidatorTests {
         // RFC 9114 § 7.2: SETTINGS, GOAWAY, MAX_PUSH_ID and CANCEL_PUSH are only allowed on the control stream.
         for type in unexpected + [.settings, .goaway, .maxPushID, .cancelPush] {
             expectH3ErrorEqual(
-                error: validator.receivedFrame(type).connectionError,
+                error: validator.receivedFrame(type).extractConnectionError(),
                 expectedCode: .unexpectedFrame,
                 expectedH3ErrorCode: .frameUnexpected,
                 expectedMessage: "Expected \(expected), got \(type)"
@@ -118,7 +118,7 @@ struct HTTP3RequestStreamValidatorTests {
         // one we didn't allow.
         let isServer = connectionType == .server
         expectH3ErrorEqual(
-            error: validator.receivedFrame(.pushPromise).connectionError,
+            error: validator.receivedFrame(.pushPromise).extractConnectionError(),
             expectedCode: .unexpectedFrame,
             expectedH3ErrorCode: isServer ? .frameUnexpected : .idError,
             expectedMessage: isServer ? "Expected \(expected), got pushPromise" : "Unexpected push promise"
@@ -146,7 +146,7 @@ struct HTTP3RequestStreamValidatorTests {
         var validator = Self.makeValidator(connectionType)
         for _ in 0..<interimResponses {
             try #require(validator.receivedFrame(.headers).kind == .decodeHead)
-            validator.receivedHead(informational: true)
+            validator.decodedHead(isInformational: true)
         }
         if headAnnounced {
             try #require(validator.receivedFrame(.headers).kind == .decodeHead)
@@ -187,7 +187,7 @@ extension HTTP3RequestStreamValidator {
             Issue.record("HEADERS weren't announced as a head", sourceLocation: sourceLocation)
             return
         }
-        self.receivedHead(informational: false)
+        self.decodedHead(isInformational: false)
     }
 }
 
@@ -215,8 +215,15 @@ extension HTTP3RequestStreamValidator.InboundFrameAction {
         }
     }
 
-    var connectionError: HTTP3Error? {
-        if case .connectionError(let error) = self { error } else { nil }
+    consuming func extractConnectionError() -> HTTP3Error? {
+        switch consume self {
+        case .decodeHead: return nil
+        case .decodeTrailers: return nil
+        case .body: return nil
+        case .ignore: return nil
+        case .connectionError(let error):
+            return error
+        }
     }
 }
 
