@@ -354,6 +354,8 @@ private struct TestConnection {
     /// - Parameters:
     ///   - streamID: The stream the datagram is addressed to.
     ///   - payload: The datagram payload.
+    ///
+    /// - Throws: If the write fails.
     func receiveDatagram(streamID: QUICStreamID, _ payload: String) throws {
         var buffer = ByteBuffer()
         buffer.writeDatagram(HTTP3Datagram(streamID: streamID, payload: ByteBuffer(string: payload)))
