@@ -865,12 +865,13 @@ public struct HTTP3ConnectionStateMachine: ~Copyable {
     public mutating func requestStreamCanReceiveDatagrams(
         streamID: QUICStreamID
     ) -> RequestStreamCanReceiveDatagramsAction {
+        precondition(streamID.isBidirectional, "Stream ID \(streamID) is not bidirectional")
         switch consume self.state {
         case .notStarted:
             fatalError("requestStreamCanReceiveDatagrams(streamID:) called before state machine started")
 
         case .initialized(var initializedState):
-            // Check that the stream initializer completed successfully.
+            // Mark the stream as able to receive datagrams, if it's still open.
             let isStillOpen = initializedState.streamIDTracker.streamInitialized(id: streamID)
 
             // Now check if datagrams are supported
