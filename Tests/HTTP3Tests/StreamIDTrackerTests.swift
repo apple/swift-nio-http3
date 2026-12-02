@@ -160,4 +160,16 @@ struct StreamIDTrackerTests {
         #expect(tracker.opennessOfStream(withID: id) == .closed)
         #expect(tracker.streamInitialized(id: id) == false)
     }
+
+    @available(anyAppleOS 27, *)
+    @Test func openStreamEqualityAndHashingIgnoreIsInitialized() {
+        let uninitialized = StreamIDTracker.OpenStream(id: 4, isInitialized: false)
+        let initialized = StreamIDTracker.OpenStream(id: 4, isInitialized: true)
+        let otherID = StreamIDTracker.OpenStream(id: 8, isInitialized: false)
+
+        #expect(uninitialized == initialized)
+        #expect(uninitialized.hashValue == initialized.hashValue)
+        #expect(uninitialized._rawHashValue(seed: 42) == initialized._rawHashValue(seed: 42))
+        #expect(uninitialized != otherID)
+    }
 }
