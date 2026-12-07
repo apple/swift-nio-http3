@@ -41,15 +41,19 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
     /// Whether this is the client's or the server's end of the stream.
     let connectionType: HTTP3ConnectionType
 
-    private var inboundState: InboundState
+    private let inboundState: InboundState
 
     private var isServer: Bool {
         self.connectionType == .server
     }
 
     package init(connectionType: HTTP3ConnectionType) {
+        self.init(connectionType: connectionType, inboundState: .awaitingHead)
+    }
+
+    private init(connectionType: HTTP3ConnectionType, inboundState: consuming InboundState) {
         self.connectionType = connectionType
-        self.inboundState = .awaitingHead
+        self.inboundState = inboundState
     }
 
     // MARK: Inbound
@@ -74,29 +78,34 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
     /// - Precondition: Traps if called after a previous ``receivedFrame`` returned ``InboundFrameAction/decodeHead``, without
     ///                 a call to ``decodedHead(isInformational:)`` in between.
     package mutating func receivedFrame(_ type: HTTP3FrameType) -> InboundFrameAction {
+        // The peer did nothing wrong: validating a frame before recording the head announced by `decodeHead` is a bug
+        // in the caller.
+        precondition(
+            self.inboundState != .decodingHead,
+            "A frame was validated before the head announced by decodeHead was recorded"
+        )
         let isServer = self.isServer
         switch type {
         case .headers:
             switch consume self.inboundState {
             case .awaitingHead:
-                self = Self.newState(.decodingHead, connectionType: self.connectionType)
+                self = .init(connectionType: self.connectionType, inboundState: .decodingHead)
                 return .decodeHead
 
             case .awaitingBodyOrTrailers:
-                self = Self.newState(.ended, connectionType: self.connectionType)
+                self = .init(connectionType: self.connectionType, inboundState: .ended)
                 return .decodeTrailers
 
             case .ended:
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
                 // H3_FRAME_UNEXPECTED.
-                self = Self.newState(.ended, connectionType: self.connectionType)
+                self = .init(connectionType: self.connectionType, inboundState: .ended)
                 return .connectionError(
                     Self.unexpectedFrameError(type: type, inbound: .ended, isServer: isServer, location: .here())
                 )
 
             case .decodingHead:
-                // The peer did nothing wrong: A developer error, trying to validated a frame before recording the head decode result.
-                preconditionFailure("A frame was validated before the head announced by decodeHead was recorded")
+                fatalError("Ruled out by the precondition above")
             }
 
         case .data:
@@ -104,26 +113,25 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
             case .awaitingHead:
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
                 // H3_FRAME_UNEXPECTED.
-                self = Self.newState(.awaitingHead, connectionType: self.connectionType)
+                self = .init(connectionType: self.connectionType, inboundState: .awaitingHead)
                 return .connectionError(
                     Self.unexpectedFrameError(type: type, inbound: .awaitingHead, isServer: isServer, location: .here())
                 )
 
             case .awaitingBodyOrTrailers:
-                self = Self.newState(.awaitingBodyOrTrailers, connectionType: self.connectionType)
+                self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers)
                 return .body
 
             case .ended:
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
                 // H3_FRAME_UNEXPECTED.
-                self = Self.newState(.ended, connectionType: self.connectionType)
+                self = .init(connectionType: self.connectionType, inboundState: .ended)
                 return .connectionError(
                     Self.unexpectedFrameError(type: type, inbound: .ended, isServer: isServer, location: .here())
                 )
 
             case .decodingHead:
-                // The peer did nothing wrong: A developer error, trying to validated a frame before recording the head decode result.
-                preconditionFailure("A frame was validated before the head announced by decodeHead was recorded")
+                fatalError("Ruled out by the precondition above")
             }
 
         case .unknown:
@@ -159,14 +167,17 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
 
     /// Records the decoded head announced by ``InboundFrameAction/decodeHead``.
     ///
-    /// - Parameter informational: Whether the head is an interim (1xx) response, which keeps waiting for the final
+    /// - Parameter isInformational: Whether the head is an interim (1xx) response, which keeps waiting for the final
     ///   head. Only a client receives responses, so a server must always pass `false`.
     package mutating func decodedHead(isInformational: Bool) {
         precondition(!(isInformational && self.isServer), "A request can't be informational")
         precondition(self.inboundState == .decodingHead, "A head was received which wasn't announced by decodeHead")
         // RFC 9114 § 4.1: a response MAY consist of multiple messages when and only when one or more interim
         // responses (1xx) precede a final response to the same request.
-        self.inboundState = isInformational ? .awaitingHead : .awaitingBodyOrTrailers
+        self = .init(
+            connectionType: self.connectionType,
+            inboundState: isInformational ? .awaitingHead : .awaitingBodyOrTrailers
+        )
     }
 
     /// What to do when the peer finished its side of the stream.
@@ -183,29 +194,32 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
     package mutating func receivedEnd() -> InboundEndAction {
         switch consume self.inboundState {
         case .awaitingHead:
-            self = Self.newState(.awaitingHead, connectionType: self.connectionType)
-            return Self.makeIncompleteError(isServer: self.isServer, location: .here())
+            self = .init(connectionType: self.connectionType, inboundState: .awaitingHead)
+            return Self.incompleteMessageAction(isServer: self.isServer, location: .here())
 
         case .decodingHead:
-            self = Self.newState(.decodingHead, connectionType: self.connectionType)
-            return Self.makeIncompleteError(isServer: self.isServer, location: .here())
+            // A head which was announced but not recorded hasn't been received. Callers record the head before they
+            // handle the FIN. If one doesn't, an incomplete message is safer than trapping on the peer's FIN.
+            self = .init(connectionType: self.connectionType, inboundState: .decodingHead)
+            return Self.incompleteMessageAction(isServer: self.isServer, location: .here())
 
         case .awaitingBodyOrTrailers:
             // TODO: If a Content-Length header was specified, we need to check whether we have received all the
             // specified bytes. If that is not the case, then the message is malformed per RFC 9114 § 4.1.2, and it
             // must be treated as a stream error.
-            self = Self.newState(.ended, connectionType: self.connectionType)
+            self = .init(connectionType: self.connectionType, inboundState: .ended)
             return .complete
 
         case .ended:
-            self = Self.newState(.ended, connectionType: self.connectionType)
+            self = .init(connectionType: self.connectionType, inboundState: .ended)
             return .complete
         }
     }
 
-    private static func makeIncompleteError(isServer: Bool, location: HTTP3Error.SourceLocation) -> InboundEndAction {
-        // A head which was announced but not recorded hasn't been received. Callers record the head before they
-        // handle the FIN. If one doesn't, an incomplete message is safer than trapping on the peer's FIN.
+    private static func incompleteMessageAction(
+        isServer: Bool,
+        location: HTTP3Error.SourceLocation
+    ) -> InboundEndAction {
         if isServer {
             // RFC 9114 § 4.1: if a client-initiated stream terminates without enough of the HTTP message to
             // provide a complete response, the server SHOULD abort its response stream with the error code
@@ -232,7 +246,6 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
                 )
             )
         }
-
     }
 
     // MARK: Errors
@@ -270,11 +283,5 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
             errorCode: .idError,
             location: location
         )
-    }
-
-    private static func newState(_ inboundState: consuming InboundState, connectionType: HTTP3ConnectionType) -> Self {
-        var new = HTTP3RequestStreamValidator(connectionType: connectionType)
-        new.inboundState = inboundState
-        return new
     }
 }

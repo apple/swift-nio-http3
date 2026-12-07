@@ -63,13 +63,17 @@ enum InboundProgress: CaseIterable, Sendable {
         #expect(validator.receivedFrame(.headers).kind == .decodeTrailers)
     }
 
-    /// The caller records the head announced by `.decodeHead` before it validates the next frame.
+    /// The caller records the head announced by `.decodeHead` before it validates the next frame, whatever its type.
     @available(anyAppleOS 27, *)
-    @Test func validatingAFrameBeforeRecordingTheHeadTraps() async {
-        await #expect(processExitsWith: .failure) {
+    @Test(arguments: [
+        HTTP3FrameType.headers, .data, .settings, .goaway, .maxPushID, .cancelPush, .pushPromise, .unknown(type: 0x21),
+    ])
+    func validatingAFrameBeforeRecordingTheHeadTraps(type: HTTP3FrameType) async {
+        // Exit tests can only capture `Codable` values, with an explicit type.
+        await #expect(processExitsWith: .failure) { [rawType = type.rawValue as UInt64] in
             var validator = HTTP3RequestStreamValidator(connectionType: .server)
-            _ = validator.receivedFrame(.headers)
-            _ = validator.receivedFrame(.data)
+            #expect(validator.receivedFrame(.headers).kind == .decodeHead)
+            _ = validator.receivedFrame(try HTTP3FrameType(rawValue: rawType))
         }
     }
 
@@ -215,8 +219,8 @@ extension HTTP3RequestStreamValidator.InboundFrameAction {
         }
     }
 
-    consuming func extractConnectionError() -> HTTP3Error? {
-        switch consume self {
+    func extractConnectionError() -> HTTP3Error? {
+        switch self {
         case .decodeHead: return nil
         case .decodeTrailers: return nil
         case .body: return nil
