@@ -90,7 +90,9 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
                 // H3_FRAME_UNEXPECTED.
                 self = Self.newState(.ended, connectionType: self.connectionType)
-                return .connectionError(Self.unexpectedFrameError(type: type, inbound: .ended, isServer: isServer, location: .here()))
+                return .connectionError(
+                    Self.unexpectedFrameError(type: type, inbound: .ended, isServer: isServer, location: .here())
+                )
 
             case .decodingHead:
                 // The peer did nothing wrong: A developer error, trying to validated a frame before recording the head decode result.
@@ -103,7 +105,9 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
                 // H3_FRAME_UNEXPECTED.
                 self = Self.newState(.awaitingHead, connectionType: self.connectionType)
-                return .connectionError(Self.unexpectedFrameError(type: type, inbound: .awaitingHead, isServer: isServer, location: .here()))
+                return .connectionError(
+                    Self.unexpectedFrameError(type: type, inbound: .awaitingHead, isServer: isServer, location: .here())
+                )
 
             case .awaitingBodyOrTrailers:
                 self = Self.newState(.awaitingBodyOrTrailers, connectionType: self.connectionType)
@@ -113,7 +117,9 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
                 // H3_FRAME_UNEXPECTED.
                 self = Self.newState(.ended, connectionType: self.connectionType)
-                return .connectionError(Self.unexpectedFrameError(type: type, inbound: .ended, isServer: isServer, location: .here()))
+                return .connectionError(
+                    Self.unexpectedFrameError(type: type, inbound: .ended, isServer: isServer, location: .here())
+                )
 
             case .decodingHead:
                 // The peer did nothing wrong: A developer error, trying to validated a frame before recording the head decode result.
@@ -126,13 +132,22 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
 
         case .settings, .goaway, .maxPushID, .cancelPush:
             // RFC 9114 § 7.2: these frames are only allowed on the control stream.
-            return .connectionError(Self.unexpectedFrameError(type: type, inbound: self.inboundState, isServer: isServer, location: .here()))
+            return .connectionError(
+                Self.unexpectedFrameError(type: type, inbound: self.inboundState, isServer: isServer, location: .here())
+            )
 
         case .pushPromise:
             if isServer {
                 // RFC 9114 § 7.2.5: a client MUST NOT send a PUSH_PROMISE frame. A server MUST treat the receipt of a
                 // PUSH_PROMISE frame as a connection error of type H3_FRAME_UNEXPECTED.
-                return .connectionError(Self.unexpectedFrameError(type: type, inbound: self.inboundState, isServer: isServer, location: .here()))
+                return .connectionError(
+                    Self.unexpectedFrameError(
+                        type: type,
+                        inbound: self.inboundState,
+                        isServer: isServer,
+                        location: .here()
+                    )
+                )
             } else {
                 // RFC 9114 § 7.2.5: a client MUST treat receipt of a PUSH_PROMISE frame that contains a larger push ID
                 // than the client has advertised as a connection error of H3_ID_ERROR. We never send MAX_PUSH_ID, so
@@ -223,7 +238,12 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
     // MARK: Errors
 
     @inline(never)
-    private static func unexpectedFrameError(type: HTTP3FrameType, inbound: borrowing InboundState, isServer: Bool, location: HTTP3Error.SourceLocation) -> HTTP3Error {
+    private static func unexpectedFrameError(
+        type: HTTP3FrameType,
+        inbound: borrowing InboundState,
+        isServer: Bool,
+        location: HTTP3Error.SourceLocation
+    ) -> HTTP3Error {
         let expected =
             switch inbound {
             case .awaitingHead: "headers"
