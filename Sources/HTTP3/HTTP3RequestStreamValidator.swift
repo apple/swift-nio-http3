@@ -12,29 +12,34 @@
 //
 //===----------------------------------------------------------------------===//
 
-/// Validates the order of the messages on a request stream (RFC 9114 § 4.1).
+package import HTTPTypes
+
+/// Validates the order of the messages on a request stream (RFC 9114 § 4.1), and that their content matches their
+/// content-length (RFC 9114 § 4.1.2).
 ///
 /// "Inbound" is the peer's message: the request for a server, the response for a client. Each message is a head (for
 /// a response, possibly preceded by interim responses), any number of body parts, and optional trailers.
 ///
 /// The validator works on message events rather than frames, so it doesn't care how the frames are parsed or encoded:
-/// ``receivedFrame(_:)`` checks the type of the next frame before its payload is parsed, and
-/// ``decodedHead(isInformational:)`` records the head once it has been decoded. ``receivedEnd()`` records the FIN.
+/// ``receivedFrame(_:length:)`` checks the type and length of the next frame before its payload is parsed, and
+/// ``decodedHead(isInformational:fields:requestMethod:)`` records the head once it has been decoded.
+/// ``receivedEnd()`` records the FIN.
 ///
-/// A rejected event leaves the state as it was. The validator doesn't remember errors: the caller decides what an
-/// error means for the stream, and stops using the validator once the stream failed.
+/// A rejected frame or head leaves the state as it was. The validator doesn't remember errors: the caller decides
+/// what an error means for the stream, and stops using the validator once the stream failed.
 @available(anyAppleOS 27, *)
 package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
-    private enum InboundState: ~Copyable, Equatable {
+    private enum InboundState: ~Copyable {
         /// Waiting for the (final) head. Interim responses bring a client back here. A HEADERS frame moves to
-        /// `decodingHead`.
+        /// `decodingHead`, the FIN to `ended`.
         case awaitingHead
         /// ``InboundFrameAction/decodeHead`` announced a head, which hasn't been recorded yet. An informational head
-        /// moves back to `awaitingHead`, any other head to `awaitingBodyOrTrailers`.
+        /// moves back to `awaitingHead`, any other head to `awaitingBodyOrTrailers`. The FIN moves to `ended`.
         case decodingHead
-        /// The final head was recorded. Trailers or the FIN move to `ended`.
-        case awaitingBodyOrTrailers
-        /// Trailers or the FIN ended the message. No more frames may follow.
+        /// The final head was recorded, and the verifier counts the body against its content-length. Trailers or the
+        /// FIN move to `ended`.
+        case awaitingBodyOrTrailers(ContentLengthVerifier)
+        /// Trailers or the FIN ended the message, complete or not. No more frames may follow.
         case ended
     }
 
@@ -45,6 +50,15 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
 
     private var isServer: Bool {
         self.connectionType == .server
+    }
+
+    private var isDecodingHead: Bool {
+        switch self.inboundState {
+        case .decodingHead: true
+        case .awaitingHead: false
+        case .awaitingBodyOrTrailers: false
+        case .ended: false
+        }
     }
 
     package init(connectionType: HTTP3ConnectionType) {
@@ -61,7 +75,8 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
     /// What to do with the next inbound frame.
     package enum InboundFrameAction: ~Copyable, Sendable {
         /// A HEADERS frame carrying the head (possibly an interim response): decode it, then call
-        /// ``HTTP3RequestStreamValidator/decodedHead(isInformational:)`` before validating the next frame.
+        /// ``HTTP3RequestStreamValidator/decodedHead(isInformational:fields:requestMethod:)`` before validating the
+        /// next frame.
         case decodeHead
         /// A HEADERS frame carrying trailers. The inbound message is complete.
         case decodeTrailers
@@ -71,19 +86,23 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
         case ignore
         /// Processing the frame would result in a connection error.
         case connectionError(HTTP3Error)
+        /// The frame makes the message malformed (RFC 9114 § 4.1.2): reset the stream with the error's code.
+        case streamError(HTTP3Error)
     }
 
-    /// Validates the type of the next inbound frame, before its payload is parsed.
+    /// Validates the type and length of the next inbound frame, before its payload is parsed.
     ///
-    /// - Precondition: Traps if called after a previous ``receivedFrame`` returned ``InboundFrameAction/decodeHead``, without
-    ///                 a call to ``decodedHead(isInformational:)`` in between.
-    package mutating func receivedFrame(_ type: HTTP3FrameType) -> InboundFrameAction {
+    /// - Parameters:
+    ///   - type: The frame's type.
+    ///   - length: The length of the frame's payload. Only a DATA frame's length counts towards the content-length.
+    /// - Returns: What to do with the frame.
+    /// - Precondition: Traps if called after a previous ``receivedFrame(_:length:)`` returned
+    ///   ``InboundFrameAction/decodeHead``, without a call to ``decodedHead(isInformational:fields:requestMethod:)``
+    ///   in between.
+    package mutating func receivedFrame(_ type: HTTP3FrameType, length: Int) -> InboundFrameAction {
         // The peer did nothing wrong: validating a frame before recording the head announced by `decodeHead` is a bug
         // in the caller.
-        precondition(
-            self.inboundState != .decodingHead,
-            "A frame was validated before the head announced by decodeHead was recorded"
-        )
+        precondition(!self.isDecodingHead, "A frame was validated before the head announced by decodeHead was recorded")
         let isServer = self.isServer
         switch type {
         case .headers:
@@ -92,9 +111,15 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
                 self = .init(connectionType: self.connectionType, inboundState: .decodingHead)
                 return .decodeHead
 
-            case .awaitingBodyOrTrailers:
-                self = .init(connectionType: self.connectionType, inboundState: .ended)
-                return .decodeTrailers
+            case .awaitingBodyOrTrailers(let verifier):
+                switch verifier.endOfMessage() {
+                case .valid:
+                    self = .init(connectionType: self.connectionType, inboundState: .ended)
+                    return .decodeTrailers
+                case .malformed(let error):
+                    self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(verifier))
+                    return .streamError(Self.malformedMessageError(error, location: .here()))
+                }
 
             case .ended:
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
@@ -118,9 +143,15 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
                     Self.unexpectedFrameError(type: type, inbound: .awaitingHead, isServer: isServer, location: .here())
                 )
 
-            case .awaitingBodyOrTrailers:
-                self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers)
-                return .body
+            case .awaitingBodyOrTrailers(let verifier):
+                switch verifier.receivedData(length: length) {
+                case .valid(let remaining):
+                    self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(remaining))
+                    return .body
+                case .malformed(let error):
+                    self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(verifier))
+                    return .streamError(Self.malformedMessageError(error, location: .here()))
+                }
 
             case .ended:
                 // RFC 9114 § 4.1: receipt of an invalid sequence of frames MUST be treated as a connection error of type
@@ -167,17 +198,43 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
 
     /// Records the decoded head announced by ``InboundFrameAction/decodeHead``.
     ///
-    /// - Parameter isInformational: Whether the head is an interim (1xx) response, which keeps waiting for the final
-    ///   head. Only a client receives responses, so a server must always pass `false`.
-    package mutating func decodedHead(isInformational: Bool) {
+    /// - Parameters:
+    ///   - isInformational: Whether the head is an interim (1xx) response, which keeps waiting for the final head.
+    ///     Only a client receives responses, so a server must always pass `false`.
+    ///   - fields: The head's field section, including the pseudo-header fields. Its content-length bounds the body.
+    ///   - requestMethod: The method of the stream's request: for a server, the one in this head; for a client, the
+    ///     one it sent. A response to HEAD has no content, and CONNECT requests and their successful responses are
+    ///     not bounded by a content-length.
+    /// - Throws: A stream error of type H3_MESSAGE_ERROR if the content-length is malformed (RFC 9114 § 4.1.2). The
+    ///   head isn't recorded then.
+    /// - Precondition: Traps if the last call to ``receivedFrame(_:length:)`` didn't return
+    ///   ``InboundFrameAction/decodeHead``, or if a server passes `isInformational`.
+    package mutating func decodedHead(
+        isInformational: Bool,
+        fields: [HTTPField],
+        requestMethod: HTTPRequest.Method
+    ) throws(HTTP3Error) {
         precondition(!(isInformational && self.isServer), "A request can't be informational")
-        precondition(self.inboundState == .decodingHead, "A head was received which wasn't announced by decodeHead")
-        // RFC 9114 § 4.1: a response MAY consist of multiple messages when and only when one or more interim
-        // responses (1xx) precede a final response to the same request.
-        self = .init(
-            connectionType: self.connectionType,
-            inboundState: isInformational ? .awaitingHead : .awaitingBodyOrTrailers
-        )
+        precondition(self.isDecodingHead, "A head was received which wasn't announced by decodeHead")
+        if isInformational {
+            // RFC 9114 § 4.1: a response MAY consist of multiple messages when and only when one or more interim
+            // responses (1xx) precede a final response to the same request. Interim responses have no content.
+            self = .init(connectionType: self.connectionType, inboundState: .awaitingHead)
+            return
+        }
+
+        let verdict =
+            if self.isServer {
+                ContentLengthVerifier.verifyingRequest(fields, requestMethod: requestMethod)
+            } else {
+                ContentLengthVerifier.verifyingResponse(fields, requestMethod: requestMethod)
+            }
+        switch verdict {
+        case .valid(let verifier):
+            self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(verifier))
+        case .malformed(let error):
+            throw Self.malformedMessageError(error, location: .here())
+        }
     }
 
     /// What to do when the peer finished its side of the stream.
@@ -188,27 +245,33 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
         case incompleteRequest(HTTP3Error)
         /// A client's response ended before its final head: tell the user, it must not be used (RFC 9114 § 4.1.1).
         case incompleteResponse(HTTP3Error)
+        /// The body was shorter than the content-length (RFC 9114 § 4.1.2): reset the stream with the error's code.
+        case malformedMessage(HTTP3Error)
     }
 
     /// Records that the peer finished its side of the stream (FIN).
+    ///
+    /// The FIN ends the inbound message whether or not it was complete: no frames can follow it.
     package mutating func receivedEnd() -> InboundEndAction {
         switch consume self.inboundState {
         case .awaitingHead:
-            self = .init(connectionType: self.connectionType, inboundState: .awaitingHead)
+            self = .init(connectionType: self.connectionType, inboundState: .ended)
             return Self.incompleteMessageAction(isServer: self.isServer, location: .here())
 
         case .decodingHead:
             // A head which was announced but not recorded hasn't been received. Callers record the head before they
             // handle the FIN. If one doesn't, an incomplete message is safer than trapping on the peer's FIN.
-            self = .init(connectionType: self.connectionType, inboundState: .decodingHead)
+            self = .init(connectionType: self.connectionType, inboundState: .ended)
             return Self.incompleteMessageAction(isServer: self.isServer, location: .here())
 
-        case .awaitingBodyOrTrailers:
-            // TODO: If a Content-Length header was specified, we need to check whether we have received all the
-            // specified bytes. If that is not the case, then the message is malformed per RFC 9114 § 4.1.2, and it
-            // must be treated as a stream error.
+        case .awaitingBodyOrTrailers(let verifier):
             self = .init(connectionType: self.connectionType, inboundState: .ended)
-            return .complete
+            switch verifier.endOfMessage() {
+            case .valid:
+                return .complete
+            case .malformed(let error):
+                return .malformedMessage(Self.malformedMessageError(error, location: .here()))
+            }
 
         case .ended:
             self = .init(connectionType: self.connectionType, inboundState: .ended)
@@ -281,6 +344,22 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
             message: "Unexpected push promise",
             cause: nil,
             errorCode: .idError,
+            location: location
+        )
+    }
+
+    @inline(never)
+    private static func malformedMessageError(
+        _ error: ContentLengthVerifier.Error,
+        location: HTTP3Error.SourceLocation
+    ) -> HTTP3Error {
+        // RFC 9114 § 4.1.2: a request or response that is malformed MUST be treated as a stream error of type
+        // H3_MESSAGE_ERROR.
+        HTTP3Error(
+            code: .malformedMessage,
+            message: error.description,
+            cause: error,
+            errorCode: .messageError,
             location: location
         )
     }

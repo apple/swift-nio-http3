@@ -236,7 +236,7 @@ enum HTTP3FrameValidator: ~Copyable {
                         self = .init(requestState: existingRequestState, responseState: existingResponseState)
                         return .forwardFrame(frame)
                     } else {
-                        switch ContentLengthVerifier.verifyingResponse(headers, requestMethod: requestMethod) {
+                        switch ContentLengthVerifier.verifyingResponse(headers.fields, requestMethod: requestMethod) {
                         case .valid(let verifier):
                             self = .init(
                                 requestState: existingRequestState,
@@ -348,7 +348,7 @@ enum HTTP3FrameValidator: ~Copyable {
                             )
                         )
                     }
-                    switch ContentLengthVerifier.verifyingRequest(headers, requestMethod: requestMethod) {
+                    switch ContentLengthVerifier.verifyingRequest(headers.fields, requestMethod: requestMethod) {
                     case .valid(let verifier):
                         self = .init(
                             requestState: .headersProcessed(verifier, requestMethod: requestMethod),
