@@ -97,8 +97,8 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
     ///   - length: The length of the frame's payload. Only a DATA frame's length counts towards the content-length.
     /// - Returns: What to do with the frame.
     /// - Precondition: Traps if called after a previous ``receivedFrame(_:length:)`` returned
-    ///   ``InboundFrameAction/decodeHead``, without a call to ``decodedHead(isInformational:fields:requestMethod:)``
-    ///   in between.
+    ///   ``InboundFrameAction/decodeHead``, without a successful call to
+    ///   ``decodedHead(isInformational:fields:requestMethod:)`` in between. A head it rejected wasn't recorded.
     package mutating func receivedFrame(_ type: HTTP3FrameType, length: Int) -> InboundFrameAction {
         // The peer did nothing wrong: validating a frame before recording the head announced by `decodeHead` is a bug
         // in the caller.
@@ -118,7 +118,7 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
                     return .decodeTrailers
                 case .malformed(let error):
                     self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(verifier))
-                    return .streamError(Self.malformedMessageError(error, location: .here()))
+                    return .streamError(HTTP3Error(error, location: .here()))
                 }
 
             case .ended:
@@ -150,7 +150,7 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
                     return .body
                 case .malformed(let error):
                     self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(verifier))
-                    return .streamError(Self.malformedMessageError(error, location: .here()))
+                    return .streamError(HTTP3Error(error, location: .here()))
                 }
 
             case .ended:
@@ -206,7 +206,7 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
     ///     one it sent. A response to HEAD has no content, and CONNECT requests and their successful responses are
     ///     not bounded by a content-length.
     /// - Throws: A stream error of type H3_MESSAGE_ERROR if the content-length is malformed (RFC 9114 § 4.1.2). The
-    ///   head isn't recorded then.
+    ///   head isn't recorded then: validating another frame traps, and the FIN counts as a message without a head.
     /// - Precondition: Traps if the last call to ``receivedFrame(_:length:)`` didn't return
     ///   ``InboundFrameAction/decodeHead``, or if a server passes `isInformational`.
     package mutating func decodedHead(
@@ -233,7 +233,7 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
         case .valid(let verifier):
             self = .init(connectionType: self.connectionType, inboundState: .awaitingBodyOrTrailers(verifier))
         case .malformed(let error):
-            throw Self.malformedMessageError(error, location: .here())
+            throw HTTP3Error(error, location: .here())
         }
     }
 
@@ -270,7 +270,7 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
             case .valid:
                 return .complete
             case .malformed(let error):
-                return .malformedMessage(Self.malformedMessageError(error, location: .here()))
+                return .malformedMessage(HTTP3Error(error, location: .here()))
             }
 
         case .ended:
@@ -344,22 +344,6 @@ package struct HTTP3RequestStreamValidator: Sendable, ~Copyable {
             message: "Unexpected push promise",
             cause: nil,
             errorCode: .idError,
-            location: location
-        )
-    }
-
-    @inline(never)
-    private static func malformedMessageError(
-        _ error: ContentLengthVerifier.Error,
-        location: HTTP3Error.SourceLocation
-    ) -> HTTP3Error {
-        // RFC 9114 § 4.1.2: a request or response that is malformed MUST be treated as a stream error of type
-        // H3_MESSAGE_ERROR.
-        HTTP3Error(
-            code: .malformedMessage,
-            message: error.description,
-            cause: error,
-            errorCode: .messageError,
             location: location
         )
     }

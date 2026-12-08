@@ -109,3 +109,19 @@ extension ContentLengthVerifier {
         case malformed(Error)
     }
 }
+
+@available(anyAppleOS 27, *)
+extension HTTP3Error {
+    /// A content-length mismatch. RFC 9114 § 4.1.2: a request or response that is malformed MUST be treated as a
+    /// stream error of type H3_MESSAGE_ERROR.
+    @inline(never)
+    init(_ error: ContentLengthVerifier.Error, location: SourceLocation) {
+        self.init(
+            code: .malformedMessage,
+            message: error.description,
+            cause: error,
+            errorCode: .messageError,
+            location: location
+        )
+    }
+}

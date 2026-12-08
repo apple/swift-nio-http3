@@ -192,17 +192,15 @@ enum InboundProgress: CaseIterable, Sendable {
         var validator = Self.makeValidator(connectionType)
         try #require(validator.receivedFrame(.headers, length: 0).kind == .decodeHead)
         let fields = contentLength.values.map { HTTPField(name: .contentLength, value: $0) }
-        #expect {
+        let error = #expect(throws: HTTP3Error.self) {
             try validator.decodedHead(isInformational: false, fields: fields, requestMethod: .get)
-        } throws: { error in
-            expectH3ErrorEqual(
-                error: error,
-                expectedCode: .malformedMessage,
-                expectedH3ErrorCode: .messageError,
-                expectedMessage: contentLength.message
-            )
-            return true
         }
+        expectH3ErrorEqual(
+            error: error,
+            expectedCode: .malformedMessage,
+            expectedH3ErrorCode: .messageError,
+            expectedMessage: contentLength.message
+        )
         // The head is still missing.
         #expect(!validator.receivedEnd().isComplete)
     }

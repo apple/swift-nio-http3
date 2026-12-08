@@ -823,16 +823,3 @@ extension HTTP3Frame {
         }
     }
 }
-
-@available(anyAppleOS 27, *)
-extension HTTP3Error {
-    fileprivate init(_ error: ContentLengthVerifier.Error, location: SourceLocation) {
-        self.init(
-            code: .malformedMessage,
-            message: error.description,
-            cause: error,
-            errorCode: .messageError,
-            location: location
-        )
-    }
-}
