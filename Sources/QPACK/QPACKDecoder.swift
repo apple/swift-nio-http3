@@ -330,6 +330,15 @@ struct QPACKDecoder {
 
 extension HTTPField {
     /// A field from a literal field line, whose value comes from the wire.
+    ///
+    /// - Parameters:
+    ///   - name: The field name.
+    ///   - value: The field value as it was decoded.
+    ///   - requireLiteralRepresentation: The field line's N bit. RFC 9204 § 4.5.4 requires an intermediary to
+    ///     encode a field with the N bit set as a literal again, so the field's `indexingStrategy` becomes
+    ///     `.disallow`, which the encoders write as the N bit.
+    /// - Returns: The field.
+    /// - Throws: ``QPACKDecoderError/invalidHeaderValue`` if `value` has characters which aren't permitted.
     @available(anyAppleOS 27, *)
     static func makeField(
         name: HTTPField.Name,
@@ -337,10 +346,10 @@ extension HTTPField {
         requireLiteralRepresentation: Bool
     ) throws(QPACKDecoderError) -> HTTPField {
         var field = HTTPField(name: name, value: value)
-        // `HTTPField.init(name:value)` legalizes values – that means it values to only allowed characters.
-        // That is fine as long only white space is trimmed. If other mutations happen, we must reject the
-        // value (RFC 9114 § 10.3). We only want to run the the `isPermittedValue` check, if the value
-        // string was modified, which we detect with a simple equals check.
+        // `HTTPField.init(name:value:)` legalizes the value: it trims leading and trailing whitespace, and replaces
+        // characters which aren't permitted with spaces. Trimming is fine, but RFC 9114 § 10.3 requires a value
+        // with characters which aren't permitted to be rejected. A valid value is kept as it is, so comparing it
+        // with `value` takes no time, and only a value `HTTPField` changed needs the second, exact scan.
         if field.value != value && !Self.isPermittedValue(value) {
             throw QPACKDecoderError.invalidHeaderValue
         }
