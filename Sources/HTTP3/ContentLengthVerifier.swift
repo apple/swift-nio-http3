@@ -22,24 +22,24 @@ struct ContentLengthVerifier {
         self.remainingBytes = remainingBytes
     }
 
-    static func verifyingRequest(_ headers: HTTP3Frame.Headers, requestMethod: HTTPRequest.Method) -> Verdict {
+    static func verifyingRequest(_ fields: [HTTPField], requestMethod: HTTPRequest.Method) -> Verdict {
         switch requestMethod {
         case .connect:
             .valid(Self(remainingBytes: nil))
         default:
-            Self.parsingContentLength(headers)
+            Self.parsingContentLength(fields)
         }
     }
 
-    static func verifyingResponse(_ headers: HTTP3Frame.Headers, requestMethod: HTTPRequest.Method) -> Verdict {
-        let status = headers.fields.first(where: { $0.name == .status }).flatMap { Int($0.value) }
+    static func verifyingResponse(_ fields: [HTTPField], requestMethod: HTTPRequest.Method) -> Verdict {
+        let status = fields.first(where: { $0.name == .status }).flatMap { Int($0.value) }
         switch (requestMethod, status) {
         case (.connect, .some(200..<300)):
             return .valid(Self(remainingBytes: nil))
         case (.head, _), (_, .some(204)), (_, .some(304)):
             return .valid(Self(remainingBytes: 0))
         default:
-            return Self.parsingContentLength(headers)
+            return Self.parsingContentLength(fields)
         }
     }
 
@@ -62,9 +62,9 @@ struct ContentLengthVerifier {
         }
     }
 
-    private static func parsingContentLength(_ headers: HTTP3Frame.Headers) -> Verdict {
+    private static func parsingContentLength(_ fields: [HTTPField]) -> Verdict {
         var value: String?
-        for field in headers.fields where field.name == .contentLength {
+        for field in fields where field.name == .contentLength {
             guard value == nil || value == field.value else {
                 return .malformed(.conflictingValues)
             }
@@ -107,5 +107,21 @@ extension ContentLengthVerifier {
     enum Verdict {
         case valid(ContentLengthVerifier)
         case malformed(Error)
+    }
+}
+
+@available(anyAppleOS 27, *)
+extension HTTP3Error {
+    /// A content-length mismatch. RFC 9114 § 4.1.2: a request or response that is malformed MUST be treated as a
+    /// stream error of type H3_MESSAGE_ERROR.
+    @inline(never)
+    init(_ error: ContentLengthVerifier.Error, location: SourceLocation) {
+        self.init(
+            code: .malformedMessage,
+            message: error.description,
+            cause: error,
+            errorCode: .messageError,
+            location: location
+        )
     }
 }
