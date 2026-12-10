@@ -12,7 +12,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-import NIOQUICHelpers
 import Testing
 
 @testable import HTTP3
@@ -140,36 +139,5 @@ struct StreamIDTrackerTests {
         tracker.streamClosed(id: .init(rawValue: 4))
         tracker.streamClosed(id: .init(rawValue: 0))
         #expect(tracker.nextExpectedClientInitiatedBidirectionalStreamID() == .init(rawValue: 8))
-    }
-
-    @Test
-    @available(anyAppleOS 27, *)
-    func streamInitialized() {
-        var tracker = StreamIDTracker()
-        let id = QUICStreamID(rawValue: 0)
-        tracker.streamOpened(id: id)
-        #expect(tracker.opennessOfStream(withID: id) == .initializing)
-        #expect(tracker.getInitializedStreamIDs { _ in true } == [])
-
-        #expect(tracker.streamInitialized(id: id) == true)
-        #expect(tracker.opennessOfStream(withID: id) == .open)
-        #expect(tracker.getOpenStreamIDs { _ in true } == [id])
-        #expect(tracker.getInitializedStreamIDs { _ in true } == [id])
-
-        #expect(tracker.streamClosed(id: id) == true)
-        #expect(tracker.opennessOfStream(withID: id) == .closed)
-        #expect(tracker.streamInitialized(id: id) == false)
-    }
-
-    @available(anyAppleOS 27, *)
-    @Test func openStreamEqualityAndHashingIgnoreIsInitialized() {
-        let uninitialized = StreamIDTracker.OpenStream(id: 4, isInitialized: false)
-        let initialized = StreamIDTracker.OpenStream(id: 4, isInitialized: true)
-        let otherID = StreamIDTracker.OpenStream(id: 8, isInitialized: false)
-
-        #expect(uninitialized == initialized)
-        #expect(uninitialized.hashValue == initialized.hashValue)
-        #expect(uninitialized._rawHashValue(seed: 42) == initialized._rawHashValue(seed: 42))
-        #expect(uninitialized != otherID)
     }
 }

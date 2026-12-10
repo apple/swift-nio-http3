@@ -48,6 +48,8 @@ final class HTTP3ConnectionCoordinator<
     /// Instances of stream handlers which need to be pinged whenever a dynamic table entry is added.
     private var streamHandlers = [QUICStreamID: StreamHandler]()
     private var datagramBuffer: HTTP3DatagramBuffer
+    /// The request streams whose stream initializer hasn't completed yet. Their datagrams stay buffered until it has.
+    private var initializingRequestStreams = Set<QUICStreamID>()
 
     @usableFromInline
     init(
@@ -127,6 +129,11 @@ final class HTTP3ConnectionCoordinator<
         self.eventLoop.assertInEventLoop()
 
         switch self.connectionStateMachine.receivedDatagram(streamID: datagram.streamID) {
+        case .forward where self.initializingRequestStreams.contains(datagram.streamID):
+            // The stream's inbound stream initializer hasn't completed yet; we can only deliver datagrams after the
+            // stream initializer has completed.
+            self.datagramBuffer.append(datagram)
+            return .drop
         case .forward:
             return .deliver
         case .buffer:
@@ -151,15 +158,15 @@ final class HTTP3ConnectionCoordinator<
         self.eventLoop.assertInEventLoop()
         guard self.connectionStateMachine.datagramsNegotiated else { return }
 
-        assert(self.connectionStateMachine.isStreamOpen(streamID))
+        // The stream may have been closed while delivering another stream's datagrams. If so, its datagrams were
+        // discarded then.
         assert(self.connection != nil)
         if let datagrams = self.datagramBuffer.unbufferDatagrams(forStream: streamID) {
             self.connection?.emitDatagrams(datagrams)
         }
     }
 
-    /// Runs the request stream initializer, informs the state machine of its completion, and delivers any buffered
-    /// datagrams for that stream if the state machine instructs us to.
+    /// Runs the request stream initializer, then delivers any datagrams buffered for that stream.
     ///
     /// - Parameters:
     ///   - streamID: The ID of the request stream.
@@ -169,16 +176,14 @@ final class HTTP3ConnectionCoordinator<
         streamID: QUICStreamID,
         _ initializer: () -> EventLoopFuture<Output>
     ) -> EventLoopFuture<Output> {
-        initializer().assumeIsolated().map { output in
-            // The stream initializer has completed. Inform the state machine that the stream is now in a state where it
-            // can receive datagrams.
-            switch self.connectionStateMachine.requestStreamCanReceiveDatagrams(streamID: streamID) {
-            case .deliverBufferedDatagrams:
-                // Deliver any datagrams buffered for this stream.
-                self.emitBufferedDatagramsIfNegotiated(forStream: streamID)
+        self.initializingRequestStreams.insert(streamID)
+        return initializer().assumeIsolated().map { output in
+            // First check if the stream is still open.
+            let isStreamOpen = self.initializingRequestStreams.remove(streamID) != nil
 
-            case .none:
-                ()
+            // Emit the buffered datagrams if the stream is open.
+            if isStreamOpen {
+                self.emitBufferedDatagramsIfNegotiated(forStream: streamID)
             }
 
             return output
@@ -699,8 +704,9 @@ final class HTTP3ConnectionCoordinator<
 
             switch onSettings.datagrams {
             case .supported(let streamIDsToNotify):
-                // Deliver datagrams which were buffered for open streams while awaiting the SETTINGS.
-                for streamID in streamIDsToNotify {
+                // Deliver datagrams which were buffered for open streams while awaiting the SETTINGS. Datagrams for
+                // streams which are still initializing are delivered once their initializers have completed.
+                for streamID in streamIDsToNotify where !self.initializingRequestStreams.contains(streamID) {
                     self.emitBufferedDatagramsIfNegotiated(forStream: streamID)
                 }
 
@@ -773,6 +779,7 @@ final class HTTP3ConnectionCoordinator<
         }
         // Anything buffered will never be delivered, drop them.
         self.datagramBuffer.discardDatagrams(forStream: streamID)
+        self.initializingRequestStreams.remove(streamID)
         let action = self.connectionStateMachine.streamClosed(
             streamID: streamID,
             streamType: streamType
