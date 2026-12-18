@@ -169,6 +169,21 @@ struct NIOHTTP3StreamHandlerTests {
         return buffer
     }
 
+    private var testResponseHeaderFields: [HTTPField] {
+        [.init(name: .status, value: "403")]
+    }
+
+    @available(anyAppleOS 27, *)
+    private var testResponsePartialHeaderBytes: ByteBuffer {
+        let encoder = StaticQPACKEncoder()
+        let fieldSection = ByteBuffer(initialCapacity: encoder.maxEncodedLength(of: self.testResponseHeaderFields)) {
+            encoder.encode(fields: self.testResponseHeaderFields, into: &$0, preferHuffmanEncoding: false)
+        }
+        var buffer = ByteBuffer()
+        buffer.writeHeadersFrame(fieldSection: fieldSection)
+        return buffer
+    }
+
     @available(anyAppleOS 27, *)
     private var testUndecodableRequestPartialHeaderBytes: ByteBuffer {
         var fieldSection = self.testRequestFieldSectionBytes
@@ -180,11 +195,11 @@ struct NIOHTTP3StreamHandlerTests {
         return buffer
     }
 
-    /// The single field carried by ``testBlockedRequestPartialHeaderBytes``.
+    /// The fields carried by ``testBlockedRequestPartialHeaderBytes``.
     ///
-    /// It is the entry inserted by ``testUnblockingEncoderInstruction``.
+    /// The cookie is the entry inserted by ``testUnblockingEncoderInstruction``.
     private var testBlockedRequestHeaderFields: [HTTPField] {
-        [.init(name: .cookie, value: "test")]
+        [.init(name: .method, value: "GET"), .init(name: .cookie, value: "test")]
     }
 
     /// A field section which the QPACK decoder cannot decode yet.
@@ -200,6 +215,8 @@ struct NIOHTTP3StreamHandlerTests {
             // RFC 9204 § 4.5.1.2: Base 0 is less than the Required Insert Count, so the sign bit is set, and the
             // Delta Base is Required Insert Count - Base - 1 = 0.
             0x80,
+            // RFC 9204 § 4.5.2: an indexed field line for static entry 17, `:method: GET`.
+            0xD1,
             // RFC 9204 § 4.5.3: an indexed field line with post-base index 0.
             0x10,
         ])
@@ -225,10 +242,11 @@ struct NIOHTTP3StreamHandlerTests {
         // other connection error it finds.
         var connectionErrors: [HTTP3Error] = []
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: true, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: true),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(onConnectionError: { connectionErrors.append($0) }),
             logger: self.logger
         )
@@ -262,10 +280,11 @@ struct NIOHTTP3StreamHandlerTests {
         #expect(try decoderStreamChannel.readOutbound(as: ByteBuffer.self) == nil)
 
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: true, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: true),
             streamID: 5,
             streamType: .request,
             qpackCoder: qpackCoder,
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(),
             logger: self.logger
         )
@@ -306,10 +325,11 @@ struct NIOHTTP3StreamHandlerTests {
     @available(anyAppleOS 27, *)
     @Test func receiveUnknownFrameFollowedByHeaders() throws {
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: true, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: true),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(),
             logger: self.logger
         )
@@ -345,10 +365,11 @@ struct NIOHTTP3StreamHandlerTests {
     @available(anyAppleOS 27, *)
     @Test func write() throws {
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .control, incoming: false, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .control, incoming: false),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(),
             logger: self.logger
         )
@@ -377,10 +398,11 @@ struct NIOHTTP3StreamHandlerTests {
         #expect(try encoderStreamChannel.readAllEncoderInstructions() == [.setDynamicTableCapacity(4096)])
 
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: false, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: false),
             streamID: 4,
             streamType: .request,
             qpackCoder: qpackCoder,
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(),
             logger: self.logger
         )
@@ -413,10 +435,11 @@ struct NIOHTTP3StreamHandlerTests {
     @available(anyAppleOS 27, *)
     @Test func writeStreamError() throws {
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: true, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: true),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(),
             logger: self.logger
         )
@@ -434,16 +457,53 @@ struct NIOHTTP3StreamHandlerTests {
             let thrownError = try errorPromise.futureResult.wait()
             throw thrownError
         }
+        // Nothing was written.
+        #expect(try channel.readOutbound(as: ByteBuffer.self) == nil)
+    }
+
+    /// The handler QPACK encodes the HEADERS frames it writes with its Huffman preference.
+    @available(anyAppleOS 27, *)
+    @Test(arguments: [true, false])
+    func writeHeadersWithHuffmanPreference(preferHuffmanEncoding: Bool) throws {
+        let handler = HTTP3StreamHandler(
+            stateMachine: .init(streamType: .request, incoming: false),
+            streamID: 4,
+            streamType: .request,
+            // Without the peer's settings the encoder can't use the dynamic table, so it writes what the static
+            // encoder writes.
+            qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: preferHuffmanEncoding,
+            delegate: TestDelegate(),
+            logger: self.logger
+        )
+        let channel = EmbeddedChannel(handlers: [handler])
+
+        try channel.writeOutbound(self.testRequestHeaderFrame)
+
+        let encoder = StaticQPACKEncoder()
+        let expectedFieldSection = ByteBuffer(
+            initialCapacity: encoder.maxEncodedLength(of: self.testRequestHeaderFields)
+        ) {
+            encoder.encode(
+                fields: self.testRequestHeaderFields,
+                into: &$0,
+                preferHuffmanEncoding: preferHuffmanEncoding
+            )
+        }
+        var expectedBytes = ByteBuffer()
+        expectedBytes.writeHeadersFrame(fieldSection: expectedFieldSection)
+        #expect(try channel.readOutbound(as: ByteBuffer.self) == expectedBytes)
     }
 
     /// Write a frame which would result in a connection error.
     @available(anyAppleOS 27, *)
     @Test func writeConnectionError() throws {
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: false, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: false),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(),
             logger: self.logger
         )
@@ -469,10 +529,11 @@ struct NIOHTTP3StreamHandlerTests {
         let eventLoop = EmbeddedEventLoop()
         let sawEOF = eventLoop.makePromise(of: Bool.self)
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: false, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: false),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(
                 onStreamClosed: { eof, _, _ in sawEOF.succeed(eof) }
             ),
@@ -499,10 +560,11 @@ struct NIOHTTP3StreamHandlerTests {
         let eventLoop = EmbeddedEventLoop()
         let connectionErrorPromise = eventLoop.makePromise(of: HTTP3Error.self)
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .control, incoming: false, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .control, incoming: false),
             streamID: 5,
             streamType: .control,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(
                 onConnectionError: { connectionErrorPromise.succeed($0) }
             ),
@@ -530,10 +592,11 @@ struct NIOHTTP3StreamHandlerTests {
         // The bool is true if the close was clean, ie we saw EOF
         let streamClosedPromise = eventLoop.makePromise(of: Bool.self)
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .control, incoming: false, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .control, incoming: false),
             streamID: 5,
             streamType: .control,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(
                 onStreamClosed: { eof, _, _ in streamClosedPromise.succeed(eof) },
             ),
@@ -551,10 +614,11 @@ struct NIOHTTP3StreamHandlerTests {
         // The bool is true if the close was clean, ie we saw EOF
         let streamClosedPromise = eventLoop.makePromise(of: Bool.self)
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .control, incoming: false, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .control, incoming: false),
             streamID: 5,
             streamType: .control,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(
                 onStreamClosed: { eof, _, _ in streamClosedPromise.succeed(eof) },
             ),
@@ -574,10 +638,11 @@ struct NIOHTTP3StreamHandlerTests {
         // The bool is true if the close was clean, ie we saw EOF
         let streamClosedPromise = eventLoop.makePromise(of: Bool.self)
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: true, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: true),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(
                 onStreamClosed: { eof, _, _ in streamClosedPromise.succeed(eof) },
             ),
@@ -625,10 +690,11 @@ struct NIOHTTP3StreamHandlerTests {
         // The bool is true if the close was clean, ie we saw EOF
         let streamClosedPromise = eventLoop.makePromise(of: Bool.self)
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: true, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: true),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(
                 onStreamClosed: { eof, _, _ in streamClosedPromise.succeed(eof) },
             ),
@@ -658,7 +724,7 @@ struct NIOHTTP3StreamHandlerTests {
         #expect(seenEvents.popFirst()?.isChannelReadComplete == true)
 
         var dataBytes = ByteBuffer()
-        dataBytes.writeHTTP3PartialFrame(.data(.init(string: "hello world")))
+        dataBytes.writeHTTP3Frame(.data(.init(string: "hello world")))
         channel.pipeline.fireChannelRead(dataBytes)
         // We do not fire a read complete. So the bytes get buffered, but nothing comes out.
         #expect(seenEvents.isEmpty())
@@ -686,10 +752,11 @@ struct NIOHTTP3StreamHandlerTests {
         let eventLoop = EmbeddedEventLoop()
 
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: true, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: true),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(
                 onStreamClosed: { _, _, _ in },
             ),
@@ -719,10 +786,11 @@ struct NIOHTTP3StreamHandlerTests {
         let eventLoop = EmbeddedEventLoop()
 
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: true, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: true),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(
                 onStreamClosed: { _, _, _ in },
             ),
@@ -769,10 +837,11 @@ struct NIOHTTP3StreamHandlerTests {
         let eventLoop = EmbeddedEventLoop()
 
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: false, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: false),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(
                 onStreamClosed: { _, _, _ in },
             ),
@@ -804,10 +873,11 @@ struct NIOHTTP3StreamHandlerTests {
         let eventLoop = EmbeddedEventLoop()
 
         let handler = HTTP3StreamHandler(
-            stateMachine: .init(streamType: .request, incoming: true, preferHuffmanEncoding: false),
+            stateMachine: .init(streamType: .request, incoming: true),
             streamID: 5,
             streamType: .request,
             qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
             delegate: TestDelegate(
                 onStreamClosed: { _, _, _ in },
             ),
@@ -855,6 +925,147 @@ struct NIOHTTP3StreamHandlerTests {
         let resetStreamEvent = try #require(recordedOutboundEvents[2].isResetStreamEvent)
         #expect(resetStreamEvent.code == QUICApplicationErrorCode(.messageError))
     }
+
+    /// The peer's STOP_SENDING only ends our sending side: writes fail, but the response still arrives.
+    @available(anyAppleOS 27, *)
+    @Test func stopSendingEventClosesOnlyOutput() throws {
+        let eventLoop = EmbeddedEventLoop()
+        let handler = HTTP3StreamHandler(
+            stateMachine: .init(streamType: .request, incoming: false),
+            streamID: 5,
+            streamType: .request,
+            qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
+            delegate: TestDelegate(
+                onStreamClosed: { _, _, _ in },
+            ),
+            logger: self.logger
+        )
+        let inboundEvents = NIOLockedValueBox<[DebugInboundEventsHandler.Event]>([])
+        let inboundEventRecorder = DebugInboundEventsHandler { event, _ in
+            inboundEvents.withLockedValue { $0.append(event) }
+        }
+        let channel = EmbeddedChannel(handlers: [handler, inboundEventRecorder], loop: eventLoop)
+        // Closing fails a write which is still pending.
+        defer { _ = try? channel.close().wait() }
+
+        // Write the request head, but don't flush it yet.
+        let pendingWritePromise = eventLoop.makePromise(of: Void.self)
+        channel.write(HTTP3Frame.headers(self.testRequestHeaderFields), promise: pendingWritePromise)
+
+        channel.pipeline.fireUserInboundEventTriggered(QUICStopSendingEvent(code: QUICApplicationErrorCode(.noError)))
+
+        // The pending write fails, and none of it reaches the QUIC stream.
+        expectH3Error(code: .remoteStreamError, h3ErrorCode: .noError) {
+            try pendingWritePromise.futureResult.wait()
+        }
+        channel.flush()
+        #expect(try channel.readOutbound(as: ByteBuffer.self) == nil)
+
+        // The pipeline learns that it can't write anymore, and the event is passed on. Nothing is reported as an error.
+        let eventsAfterStopSending = inboundEvents.withLockedValue { $0 }
+        try #require(eventsAfterStopSending.count == 3)
+        #expect(eventsAfterStopSending[0].isChannelRegistered)
+        #expect(eventsAfterStopSending[1].isOutputClosedEvent)
+        #expect(eventsAfterStopSending[2].isStopSendingEvent?.code == QUICApplicationErrorCode(.noError))
+
+        // The response still arrives.
+        try channel.writeInbound(self.testResponsePartialHeaderBytes)
+        channel.pipeline.fireUserInboundEventTriggered(ChannelEvent.inputClosed)
+        try handler.channelReadComplete(context: channel.pipeline.syncOperations.context(handler: handler))
+
+        let eventsAfterResponse = Array(inboundEvents.withLockedValue { $0 }.dropFirst(3))
+        try #require(eventsAfterResponse.count == 3)
+        let readFrameAny = try #require(eventsAfterResponse[0].readValue)
+        #expect(handler.unwrapOutboundIn(readFrameAny) == .headers(self.testResponseHeaderFields))
+        #expect(eventsAfterResponse[1].isChannelReadComplete)
+        #expect(eventsAfterResponse[2].isInputClosedEvent)
+
+        // Later writes fail the same way, and add no event to the pipeline.
+        let laterWritePromise = eventLoop.makePromise(of: Void.self)
+        channel.writeAndFlush(HTTP3Frame.data(.init(bytes: [1, 2, 3])), promise: laterWritePromise)
+        expectH3Error(code: .remoteStreamError, h3ErrorCode: .noError) {
+            try laterWritePromise.futureResult.wait()
+        }
+        #expect(inboundEvents.withLockedValue { $0 }.count == 6)
+    }
+
+    /// When a stream closes after the whole response has arrived, NIOQUIC reports the peer's STOP\_SENDING as an error.
+    /// Nothing was lost, so nothing is reported.
+    @available(anyAppleOS 27, *)
+    @Test func stopSendingErrorAfterEOFIsNotReported() throws {
+        let eventLoop = EmbeddedEventLoop()
+        let handler = HTTP3StreamHandler(
+            stateMachine: .init(streamType: .request, incoming: false),
+            streamID: 5,
+            streamType: .request,
+            qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
+            delegate: TestDelegate(
+                onStreamClosed: { _, _, _ in },
+            ),
+            logger: self.logger
+        )
+        let inboundEvents = NIOLockedValueBox<[DebugInboundEventsHandler.Event]>([])
+        let inboundEventRecorder = DebugInboundEventsHandler { event, _ in
+            inboundEvents.withLockedValue { $0.append(event) }
+        }
+        let channel = EmbeddedChannel(handlers: [handler, inboundEventRecorder], loop: eventLoop)
+
+        // NIOQUIC's sequence, as `stopSendingAfterCompleteResponseIsNotReported` in `AsyncEndToEndTests` checks: the
+        // response and its end in one read, then the event, the error, and the close.
+        try channel.writeOutbound(HTTP3Frame.headers(self.testRequestHeaderFields))
+        channel.pipeline.fireChannelRead(self.testResponsePartialHeaderBytes)
+        channel.pipeline.fireUserInboundEventTriggered(ChannelEvent.inputClosed)
+        channel.pipeline.fireChannelReadComplete()
+        channel.pipeline.fireUserInboundEventTriggered(QUICStopSendingEvent(code: QUICApplicationErrorCode(.noError)))
+        channel.pipeline.fireErrorCaught(QUICStopSendingError(code: QUICApplicationErrorCode(.noError)))
+        try channel.close().wait()
+
+        let recordedEvents = inboundEvents.withLockedValue { $0 }
+        try #require(recordedEvents.count == 8)
+        #expect(recordedEvents[0].isChannelRegistered)
+        let readFrameAny = try #require(recordedEvents[1].readValue)
+        #expect(handler.unwrapOutboundIn(readFrameAny) == .headers(self.testResponseHeaderFields))
+        #expect(recordedEvents[2].isInputClosedEvent)
+        #expect(recordedEvents[3].isChannelReadComplete)
+        #expect(recordedEvents[4].isOutputClosedEvent)
+        #expect(recordedEvents[5].isStopSendingEvent != nil)
+        #expect(recordedEvents[6].isChannelInactive)
+        #expect(recordedEvents[7].isChannelUnregistered)
+    }
+
+    /// A STOP_SENDING error before the end of the response means the stream closes with inbound data missing. That is
+    /// reported like any other stream error.
+    @available(anyAppleOS 27, *)
+    @Test func stopSendingErrorBeforeEOFIsAStreamError() throws {
+        let eventLoop = EmbeddedEventLoop()
+        let handler = HTTP3StreamHandler(
+            stateMachine: .init(streamType: .request, incoming: false),
+            streamID: 5,
+            streamType: .request,
+            qpackCoder: makeTestQPACKCoder(),
+            preferHuffmanEncoding: false,
+            delegate: TestDelegate(
+                onStreamClosed: { _, _, _ in },
+            ),
+            logger: self.logger
+        )
+        let inboundEvents = NIOLockedValueBox<[DebugInboundEventsHandler.Event]>([])
+        let inboundEventRecorder = DebugInboundEventsHandler { event, _ in
+            inboundEvents.withLockedValue { $0.append(event) }
+        }
+        let channel = EmbeddedChannel(handlers: [handler, inboundEventRecorder], loop: eventLoop)
+
+        channel.pipeline.fireErrorCaught(QUICStopSendingError(code: QUICApplicationErrorCode(.noError)))
+
+        let recordedEvents = inboundEvents.withLockedValue { $0 }
+        try #require(recordedEvents.count == 2)
+        #expect(recordedEvents[0].isChannelRegistered)
+        let error = try #require(recordedEvents[1].isHTTP3Error)
+        #expect(error.code == .remoteStreamError)
+        #expect(error.h3ErrorCode == .noError)
+    }
 }
 
 extension DebugInboundEventsHandler.Event {
@@ -874,6 +1085,26 @@ extension DebugInboundEventsHandler.Event {
         switch self {
         case .errorCaught(let error as HTTP3Error):
             return error
+
+        default:
+            return nil
+        }
+    }
+
+    var isOutputClosedEvent: Bool {
+        switch self {
+        case .userInboundEventTriggered(let event as ChannelEvent):
+            return event == .outputClosed
+
+        default:
+            return false
+        }
+    }
+
+    var isStopSendingEvent: NIOQUICHelpers.QUICStopSendingEvent? {
+        switch self {
+        case .userInboundEventTriggered(let event as NIOQUICHelpers.QUICStopSendingEvent):
+            return event
 
         default:
             return nil
