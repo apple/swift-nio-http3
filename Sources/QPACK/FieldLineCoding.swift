@@ -111,6 +111,11 @@ public struct EncodedFieldSectionPrefix: Sendable, Hashable {
         // if ReqInsertCount == 0:
         //     Error
         if self.encodedRequiredInsertCount == 0 {
+            // RFC 9204 § 4.5.1.2: a Sign bit of 1 is invalid when the Required Insert Count is less than or equal to
+            // the Delta Base, which a count of zero always is.
+            if self.signBit {
+                return nil
+            }
             return .init(requiredInsertCount: 0, base: self.deltaBase)
         }
         let maxEntries = FieldSectionPrefix.maxEntries(maxTableCapacity: maxCapacity)
@@ -137,7 +142,12 @@ public struct EncodedFieldSectionPrefix: Sendable, Hashable {
         if self.signBit {
             base = reqInsertCount - self.deltaBase - 1
         } else {
-            base = reqInsertCount + self.deltaBase
+            // Delta Base comes from the wire and can be as large as `Int.max`.
+            let (sum, overflow) = reqInsertCount.addingReportingOverflow(self.deltaBase)
+            if overflow {
+                return nil
+            }
+            base = sum
         }
         if base < 0 {
             // RFC 9204 § 4.5.1.2: The value of Base MUST NOT be negative.

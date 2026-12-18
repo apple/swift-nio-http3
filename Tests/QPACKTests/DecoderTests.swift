@@ -33,6 +33,18 @@ struct DecoderTests {
     }
 
     @available(anyAppleOS 27, *)
+    @Test func testDecodeLiteralNeverIndexed() throws {
+        let tester = QPACKDecoderTester(dynamicTableMaxCapacity: 0)
+
+        let prefix = FieldSectionPrefix(requiredInsertCount: 0, base: 0)
+        let line = FieldLine.literal(requireLiteralRepresentation: true, name: "hello", value: "World")
+        let fields: [HTTPField]? = try tester.decodeFieldSection(prefix, lines: [line]).unwrap()
+        tester.assertNoMoreInstructions()
+
+        #expect(fields == [HTTPField(name: .init("Hello")!, value: "World").neverIndexed])
+    }
+
+    @available(anyAppleOS 27, *)
     @Test func testDecodeIndexedStatic() throws {
         let tester = QPACKDecoderTester(dynamicTableMaxCapacity: 0)
 
@@ -70,7 +82,7 @@ struct DecoderTests {
         let fields: [HTTPField]? = try tester.decodeFieldSection(prefix, lines: [line]).unwrap()
         tester.assertNoMoreInstructions()
 
-        #expect(fields == [HTTPField(name: .contentType, value: "image/png")])
+        #expect(fields == [HTTPField(name: .contentType, value: "image/png").neverIndexed])
     }
 
     @available(anyAppleOS 27, *)
@@ -262,7 +274,7 @@ struct DecoderTests {
         #expect(tester.popInstruction() == .sectionAcknowledgement(streamID: 1))
         tester.assertNoMoreInstructions()
 
-        #expect(fields == [HTTPField(name: .init("Hello")!, value: "NewValue")])
+        #expect(fields == [HTTPField(name: .init("Hello")!, value: "NewValue").neverIndexed])
     }
 
     @available(anyAppleOS 27, *)
@@ -336,7 +348,8 @@ struct DecoderTests {
             #expect(tester.popInstruction() == .insertCountIncrement(increment: 1))
         }
 
-        let prefix = FieldSectionPrefix(requiredInsertCount: 3, base: 1)
+        // The section references absolute index 7, so it needs the first 8 inserts (RFC 9204 § 2.2.3).
+        let prefix = FieldSectionPrefix(requiredInsertCount: 8, base: 1)
         let line = FieldLine.literalWithNameReferenceWithPostBase(
             requireLiteralRepresentation: true,
             index: 6,  // absolute index 7 (base + 6)
@@ -346,7 +359,7 @@ struct DecoderTests {
         #expect(tester.popInstruction() == .sectionAcknowledgement(streamID: 1))
         tester.assertNoMoreInstructions()
 
-        #expect(fields == [HTTPField(name: .init("Hello7")!, value: "NewValue")])
+        #expect(fields == [HTTPField(name: .init("Hello7")!, value: "NewValue").neverIndexed])
     }
 
     @available(anyAppleOS 27, *)
@@ -424,6 +437,132 @@ struct DecoderTests {
         tester.assertNoMoreInstructions()
     }
 
+    /// RFC 9204 § 2.2.3: a reference to an absolute index at or past the Required Insert Count is an error, even if
+    /// the table holds that entry by the time the section is decoded.
+    @available(anyAppleOS 27, *)
+    @Test func testDecodeReferencePastTheRequiredInsertCount() throws {
+        let tester = QPACKDecoderTester(dynamicTableMaxCapacity: 100)
+        try tester.processInstruction(.setDynamicTableCapacity(100))
+        try tester.processInstruction(.insertWithLiteralName(name: "x-a", value: "a"))
+        try tester.processInstruction(.insertWithLiteralName(name: "x-b", value: "b"))
+        // Absolute index 1 exists, but the section claims to need only the first insert.
+        let prefix = FieldSectionPrefix(requiredInsertCount: 1, base: 1)
+        let lines = ByteBuffer(fieldLines: [.indexedWithPostBase(index: 0)])
+        #expect(throws: QPACKDecoderError.invalidReference) {
+            try tester.decodeFieldSection(prefix, lines: lines).unwrap()
+        }
+    }
+
+    /// A Base of up to `Int.max` decodes from a Required Insert Count of zero, so adding a post-Base index to it must
+    /// not trap.
+    @available(anyAppleOS 27, *)
+    @Test func testDecodePostBaseIndexPastIntMax() throws {
+        let tester = QPACKDecoderTester(dynamicTableMaxCapacity: 100)
+        let prefix = FieldSectionPrefix(requiredInsertCount: 0, base: .max)
+        for line in [
+            FieldLine.indexedWithPostBase(index: 1),
+            .literalWithNameReferenceWithPostBase(requireLiteralRepresentation: false, index: .max, value: "v"),
+        ] {
+            let lines = ByteBuffer(fieldLines: [line])
+            #expect(throws: QPACKDecoderError.invalidReference, "\(line)") {
+                try tester.decodeFieldSection(prefix, lines: lines).unwrap()
+            }
+        }
+    }
+
+    /// A relative index larger than Base would reach an absolute index below zero, as far as `Int.min`.
+    @available(anyAppleOS 27, *)
+    @Test func testDecodeRelativeIndexPastBase() throws {
+        let tester = QPACKDecoderTester(dynamicTableMaxCapacity: 100)
+        try tester.processInstruction(.setDynamicTableCapacity(100))
+        try tester.processInstruction(.insertWithLiteralName(name: "x-a", value: "a"))
+        let prefix = FieldSectionPrefix(requiredInsertCount: 1, base: 0)
+        for index in [0, 1, Int.max] {
+            let lines = ByteBuffer(fieldLines: [.indexed(.dynamicTable, index: index)])
+            #expect(throws: QPACKDecoderError.invalidReference, "index \(index)") {
+                try tester.decodeFieldSection(prefix, lines: lines).unwrap()
+            }
+        }
+    }
+
+    /// RFC 9114 § 10.3: a value with a CR, LF, NUL or DEL makes the message malformed, so it is rejected rather than
+    /// cleaned up. That holds for values after a name of either table, and after a literal name.
+    @available(anyAppleOS 27, *)
+    @Test func testDecodeLineWithInvalidValue() throws {
+        let tester = QPACKDecoderTester(dynamicTableMaxCapacity: 100)
+        try tester.processInstruction(.setDynamicTableCapacity(100))
+        try tester.processInstruction(.insertWithLiteralName(name: "x-a", value: "a"))
+
+        let cases: [(FieldLine, FieldSectionPrefix)] = [
+            (
+                .literalWithNameReference(
+                    requireLiteralRepresentation: false,
+                    table: .staticTable,
+                    index: 1,
+                    value: "/\r\n"
+                ),
+                FieldSectionPrefix(requiredInsertCount: 0, base: 0)
+            ),
+            (
+                .literalWithNameReference(
+                    requireLiteralRepresentation: false,
+                    table: .dynamicTable,
+                    index: 0,
+                    value: "\0"
+                ),
+                FieldSectionPrefix(requiredInsertCount: 1, base: 1)
+            ),
+            (
+                .literalWithNameReferenceWithPostBase(requireLiteralRepresentation: false, index: 0, value: "a\nb"),
+                FieldSectionPrefix(requiredInsertCount: 1, base: 0)
+            ),
+            (
+                .literal(requireLiteralRepresentation: false, name: "x-b", value: "a\r\nx-c: d"),
+                FieldSectionPrefix(requiredInsertCount: 0, base: 0)
+            ),
+            (
+                .literal(requireLiteralRepresentation: false, name: "x-b", value: "a\u{7F}b"),
+                FieldSectionPrefix(requiredInsertCount: 0, base: 0)
+            ),
+        ]
+        for (line, prefix) in cases {
+            let lines = ByteBuffer(fieldLines: [line])
+            #expect(throws: QPACKDecoderError.invalidHeaderValue, "\(line)") {
+                try tester.decodeFieldSection(prefix, lines: lines).unwrap()
+            }
+        }
+    }
+
+    /// Leading and trailing whitespace isn't part of a field value, but it doesn't make the message malformed
+    /// either: it is trimmed, and the field decodes. HTAB is permitted within the value.
+    @available(anyAppleOS 27, *)
+    @Test func testDecodeLineWithSurroundingWhitespace() throws {
+        let tester = QPACKDecoderTester(dynamicTableMaxCapacity: 1000)
+        try tester.processInstruction(.setDynamicTableCapacity(1000))
+        try tester.processInstruction(.insertWithLiteralName(name: "x-a", value: " a\tb "))
+
+        let lines: [FieldLine] = [
+            .literal(requireLiteralRepresentation: false, name: "x-b", value: " a\tb "),
+            .literalWithNameReference(
+                requireLiteralRepresentation: false,
+                table: .staticTable,
+                index: 1,
+                value: "\t/ "
+            ),
+            .indexed(.dynamicTable, index: 0),
+        ]
+        let prefix = FieldSectionPrefix(requiredInsertCount: 1, base: 1)
+        let fields = try tester.decodeFieldSection(prefix, lines: lines).unwrap()
+
+        #expect(
+            fields == [
+                HTTPField(name: HTTPField.Name("x-b")!, value: "a\tb"),
+                HTTPField(name: HTTPField.Name(parsed: ":path")!, value: "/"),
+                HTTPField(name: HTTPField.Name("x-a")!, value: "a\tb"),
+            ]
+        )
+    }
+
     // MARK: Test processing instructions
 
     @available(anyAppleOS 27, *)
@@ -445,6 +584,26 @@ struct DecoderTests {
         var decoder = QPACKDecoder(dynamicTableMaxCapacity: 1000)
         try decoder.assertSetDynamicTableCapacity(100)
         try decoder.assertInsertEntry(name: "test", value: "hello")
+    }
+
+    /// A value which isn't permitted is rejected when it is inserted, as an invalid name is. Otherwise the table would
+    /// carry a CR or LF which no field line could, cleaned up into a space.
+    @available(anyAppleOS 27, *)
+    @Test func testInsertInvalidValue() throws {
+        var decoder = QPACKDecoder(dynamicTableMaxCapacity: 1000)
+        try decoder.assertSetDynamicTableCapacity(100)
+        try decoder.assertInsertEntry(name: "test", value: "hello")
+        let instructions: [QPACKEncoderInstruction] = [
+            .insertWithLiteralName(name: "x-a", value: "a\r\nb"),
+            .insertWithNameReference(.staticTable, relativeIndex: 1, value: "/\0"),
+            .insertWithNameReference(.dynamicTable, relativeIndex: 0, value: "\n"),
+        ]
+        for instruction in instructions {
+            #expect(throws: QPACKDecoderError.invalidHeaderValue, "\(instruction)") {
+                try decoder.processInstruction(instruction)
+            }
+        }
+        #expect(decoder.insertCount == 1)
     }
 
     @available(anyAppleOS 27, *)
@@ -666,5 +825,14 @@ extension QPACKDecodeResult {
         case .error(let error):
             throw error
         }
+    }
+}
+
+extension HTTPField {
+    /// The field as a literal line with the N bit set decodes: never to be indexed (RFC 9204 § 4.5.4).
+    fileprivate var neverIndexed: HTTPField {
+        var field = self
+        field.indexingStrategy = .disallow
+        return field
     }
 }
