@@ -196,13 +196,10 @@ struct QPACKStateMachine<DecodeContext>: ~Copyable {
             switch consume self.state {
             case .initial(let initial):
                 self = .init(state: .initial(initial))
-                return .emitConnectionError(.decoderInstructionWithoutDynamicTable)
             case .awaitingStream(let awaitingStream):
                 self = .init(state: .awaitingStream(awaitingStream))
-                return .emitConnectionError(.decoderInstructionWithoutDynamicTable)
             case .withoutDynamic(let withoutDynamic):
                 self = .init(state: .withoutDynamic(withoutDynamic))
-                return .emitConnectionError(.decoderInstructionWithoutDynamicTable)
             case .withDynamic(var withDynamic):
                 do {
                     try withDynamic.encoder.processInstruction(instruction)
@@ -214,6 +211,12 @@ struct QPACKStateMachine<DecodeContext>: ~Copyable {
                     return .emitConnectionError(.invalidDecoderInstruction)
                 }
             }
+
+            // RFC 9204 § 2.2.2.2 permits cancellation even when there are no dynamic table references to release.
+            if case .streamCancellation = instruction {
+                return nil
+            }
+            return .emitConnectionError(.decoderInstructionWithoutDynamicTable)
         }
     }
 
