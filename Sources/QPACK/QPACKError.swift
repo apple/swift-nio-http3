@@ -26,7 +26,7 @@ public enum QPACKError: Error, Sendable, Hashable {
     /// The peer's encoder sent an instruction which can't be processed (RFC 9204 § 6).
     case invalidEncoderInstruction
 
-    /// The peer's decoder sent an instruction while no dynamic table is in use.
+    /// The peer's decoder sent an instruction requiring a dynamic table when none is in use.
     case decoderInstructionWithoutDynamicTable
 
     /// The peer's decoder sent an instruction which can't be processed (RFC 9204 § 6).

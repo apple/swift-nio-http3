@@ -718,7 +718,7 @@ struct QPACKStateMachineTests {
             encoderTableMaxCapacity: 100,
             peersDecoderTableMaxCapacity: 100
         )
-        // We can't receive instructions from the remote decoder until we ourselves have sent an instruction to indicate support of the dynamic table
+        // Until the encoder stream is ready, the peer has no dynamic references to acknowledge.
         let action = stateMachine.receivedIncomingDecoderInstruction(.sectionAcknowledgement(streamID: 1))
         guard case .emitConnectionError(let error) = action else {
             Issue.record("Unexpected action")

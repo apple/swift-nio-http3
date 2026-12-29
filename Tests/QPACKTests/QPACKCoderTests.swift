@@ -572,6 +572,20 @@ struct QPACKCoderTests {
     }
 
     @available(anyAppleOS 27, *)
+    @Test(arguments: [nil, 0, 1024])
+    func streamCancellationWithoutDynamicReferences(peerCapacity: Int?) throws {
+        let connection = TestConnection()
+        let coder = Self.makeTestCoder(errorDelegate: connection)
+        if let peerCapacity {
+            try coder.receivedRemoteSettings(maxQueueSize: 100, peersDecoderTableMaxCapacity: peerCapacity)
+        }
+
+        let streamID = QUICStreamID(4)
+        _ = coder.encodeFieldSection([.init(name: .cookie, value: "test")], streamID: streamID)
+        try coder.receivedIncomingDecoderInstruction(.streamCancellation(streamID: streamID))
+    }
+
+    @available(anyAppleOS 27, *)
     @Test func incomingDecoderInstructionWithoutDynamicTableIsAConnectionError() throws {
         let connection = TestConnection()
         let coder = Self.makeTestCoder(errorDelegate: connection)

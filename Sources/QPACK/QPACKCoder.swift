@@ -271,12 +271,12 @@ public final class QPACKCoder<
 
     /// Call this method when an instruction has been received on the peer's QPACK decoder stream.
     ///
-    /// Section acknowledgements, stream cancellations and insert count increments tell this endpoint's encoder
-    /// which of its dynamic table entries the peer has seen, which is what lets the encoder evict them.
+    /// A stream cancellation releases outstanding references to dynamic table entries on that stream.
+    /// If the dynamic table isn't in use, the cancellation has no effect.
     ///
-    /// - Throws: A connection error: ``QPACKCoderError/decoderInstructionWithoutDynamicTable`` if the dynamic table
-    ///   isn't in use, or ``QPACKCoderError/invalidDecoderInstruction`` if the instruction doesn't match the
-    ///   encoder's state.
+    /// - Throws: A connection error: ``QPACKError/decoderInstructionWithoutDynamicTable`` for a section acknowledgement
+    ///   or insert count increment when the dynamic table isn't in use, or ``QPACKError/invalidDecoderInstruction``
+    ///   if the instruction doesn't match the encoder's state.
     @_spi(PackageInternal)
     public func receivedIncomingDecoderInstruction(
         _ instruction: QPACKDecoderInstruction
